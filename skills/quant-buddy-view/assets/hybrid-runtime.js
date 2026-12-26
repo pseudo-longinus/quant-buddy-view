@@ -1,5 +1,8 @@
 /* QB_HYBRID_RUNTIME_V1 — QuantBuddy hybrid-v1 declarative renderer.
-window.QBHybrid = {version, mount, hydrate, renderElement, resolvePath, buildChartOption}; */
+R6-A 起新增 BacktestChart / HeatmapChart 组件与时序窗口纯函数；
+修改运行时须同步维护 SSR（scripts/hybrid_compiler.py）一致性与回归测试。
+window.QBHybrid = {version, mount, hydrate, renderElement, resolvePath, buildChartOption,
+sliceWindow, rebaseSeries, alignSeries, computeWindowMetrics, formatYtdLabel, buildBacktestOption}; */
 (function () {
 'use strict';
 const getHost = () => typeof window !== 'undefined' ? window
@@ -15,7 +18,9 @@ const parseSegments = path => {
 const raw = String(path == null ? '' : path).trim();
 if (!raw) return null;
 const segs = raw.split('.');
-for (const seg of segs) if (!/^[\w$]+$/.test(seg)) return null;
+/* R6-A P0 修复：与 Python 端 _PATH_SEG_RE 同口径，允许中文/字母/数字/_/$/-，
+   否则「series.策略净值」等中文键名 $ref 在运行期全部解析为 null（LIVE_VALUE_EMPTY）。 */
+for (const seg of segs) if (!/^[\p{L}\p{N}_$-]+$/u.test(seg)) return null;
 return segs;
 };
 function resolvePath(obj, path) {
@@ -101,6 +106,266 @@ return {x, series};
 const axisFont = o => (o && o.narrow ? 10 : 12);
 const valAxis = (o, extra) => Object.assign({type: 'value', axisLabel: {fontSize: axisFont(o)},
 splitLine: {lineStyle: {color: '#EEE9DF'}}}, extra || {});
+/* ── R6-A：回测窗口/对齐/绩效纯函数（与 scripts/hybrid_backtest_math.py <1e-9 精度对齐） ── */
+function parseYmd(s) {
+const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s == null ? '' : s).trim());
+return m ? {y: Number(m[1]), m: Number(m[2]), d: Number(m[3])} : null;
+}
+const isLeapYear = y => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+function isValidDate(value) {
+const p = parseYmd(value);
+if (!p || p.m < 1 || p.m > 12 || p.d < 1) return false;
+const dim = [31, isLeapYear(p.y) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+return p.d <= dim[p.m - 1];
+}
+function shiftYears(dateText, years) {
+const p = parseYmd(dateText);
+if (!p) return null;
+const y = p.y - Number(years);
+let d = p.d;
+if (p.m === 2 && d === 29 && !isLeapYear(y)) d = 28;
+return y + '-' + ('0' + p.m).slice(-2) + '-' + ('0' + d).slice(-2);
+}
+function formatYtdLabel(latest) {
+const p = parseYmd(latest);
+return p ? p.y + '至今' : '今年至今';
+}
+function spanDays(dates) {
+if (!Array.isArray(dates) || dates.length < 2) return 0;
+const a = parseYmd(dates[0]); const b = parseYmd(dates[dates.length - 1]);
+if (!a || !b) return 0;
+return Math.round((Date.UTC(b.y, b.m - 1, b.d) - Date.UTC(a.y, a.m - 1, a.d)) / 86400000);
+}
+function sliceWindow(dates, key) {
+const list = Array.isArray(dates) ? dates : [];
+const n = list.length;
+const win = {key: String(key), label: '', startIndex: -1, baseIndex: -1, endIndex: -1,
+disabled: false, reason: null, startedLate: false};
+const latest = String(list[n - 1] == null ? '' : list[n - 1]);
+if (!n || !isValidDate(latest)) { win.disabled = true; win.reason = '日期序列不可用'; return win; }
+if (win.key === 'ALL') { win.label = '全历史'; win.startIndex = 0; win.baseIndex = 0; win.endIndex = n - 1; return win; }
+if (win.key === 'YTD') {
+const year = Number(latest.slice(0, 4));
+win.label = formatYtdLabel(latest);
+let found = -1;
+for (let i = n - 1; i >= 0; i--) {
+const t = String(list[i] == null ? '' : list[i]);
+if (isValidDate(t) && Number(t.slice(0, 4)) < year) { found = i; break; }
+}
+if (found >= 0) { win.startIndex = found; win.baseIndex = found; win.endIndex = n - 1; }
+else { win.startIndex = 0; win.baseIndex = 0; win.endIndex = n - 1; win.startedLate = true; }
+return win;
+}
+const yearsN = /^\dY$/.test(win.key) ? Number(win.key.slice(0, 1)) : 0;
+if (!yearsN) { win.disabled = true; win.reason = '未知窗口档位'; return win; }
+win.label = '近' + yearsN + '年';
+const target = shiftYears(latest, yearsN);
+let found = -1;
+if (target) for (let i = n - 1; i >= 0; i--) {
+const t = String(list[i] == null ? '' : list[i]);
+if (isValidDate(t) && t <= target) { found = i; break; }
+}
+if (found < 0) { win.disabled = true; win.reason = '样本不足 ' + yearsN + ' 年'; return win; }
+win.startIndex = found; win.baseIndex = found; win.endIndex = n - 1;
+return win;
+}
+function alignSeries(seriesValues, window) {
+const start = Math.max(0, Math.floor(Number(window && window.startIndex) || 0));
+const endRaw = Number(window && window.endIndex);
+if (!Array.isArray(seriesValues) || !isFinite(endRaw) || endRaw < start) {
+return {aligned: [], order: [], commonBaseIndex: -1, dropped: []};
+}
+const end = endRaw;
+const dropped = [];
+const order = [];
+let commonBase = -1;
+for (let s = 0; s < seriesValues.length; s++) {
+const arr = Array.isArray(seriesValues[s]) ? seriesValues[s] : [];
+let found = -1;
+for (let i = start; i <= end; i++) {
+if (finiteOrNull(arr[i]) != null) { found = i; break; }
+}
+if (found < 0) dropped.push(s); else { order.push(s); if (found > commonBase) commonBase = found; }
+}
+const aligned = [];
+for (let s = 0; s < seriesValues.length; s++) {
+if (dropped.indexOf(s) >= 0) continue;
+const arr = Array.isArray(seriesValues[s]) ? seriesValues[s] : [];
+const baseVal = finiteOrNull(arr[commonBase]);
+const chunk = [];
+for (let i = commonBase; i <= end; i++) {
+const raw = finiteOrNull(arr[i]);
+if (raw == null) chunk.push(null);
+else if (baseVal != null && baseVal > 0) chunk.push(raw / baseVal);
+else chunk.push(raw);
+}
+aligned.push(chunk);
+}
+return {aligned: aligned, order: order, commonBaseIndex: commonBase, dropped: dropped};
+}
+function computeWindowMetrics(rebased, rf) {
+const list = (Array.isArray(rebased) ? rebased : []).map(v => finiteOrNull(v)).filter(v => v != null);
+const n = list.length;
+const out = {ret: null, annRet: null, maxDD: null, sharpe: null, tradingDays: n ? n - 1 : 0};
+if (!n) return out;
+out.ret = list[n - 1] - 1;
+if (out.tradingDays >= 60 && 1 + out.ret > 0) out.annRet = Math.pow(1 + out.ret, 252 / out.tradingDays) - 1;
+let peak = null; let maxDD = null;
+for (const v of list) {
+if (peak == null || v > peak) peak = v;
+if (peak > 0) { const dd = v / peak - 1; if (maxDD == null || dd < maxDD) maxDD = dd; }
+}
+out.maxDD = maxDD;
+const daily = [];
+for (let i = 0; i < n - 1; i++) if (list[i] !== 0) daily.push(list[i + 1] / list[i] - 1);
+if (daily.length >= 2) {
+let sum = 0;
+for (const x of daily) sum += x;
+const mean = sum / daily.length;
+let varSum = 0;
+for (const x of daily) varSum += (x - mean) * (x - mean);
+const std = Math.sqrt(varSum / (daily.length - 1));
+if (std > 0) out.sharpe = (mean - (Number(rf) || 0) / 252) / std * Math.sqrt(252);
+}
+return out;
+}
+function hasNonPositive(rebased) {
+const list = Array.isArray(rebased) ? rebased : [];
+for (const v of list) { const n = finiteOrNull(v); if (n != null && n <= 0) return true; }
+return false;
+}
+function fmtPct(v, digits) {
+const n = finiteOrNull(v);
+if (n == null) return '—';
+const d = typeof digits === 'number' && isFinite(digits) ? Math.max(0, Math.min(6, Math.floor(digits))) : 2;
+const scaled = n * 100;
+return (scaled > 0 ? '+' : '') + scaled.toFixed(d) + '%';
+}
+function fmtRatio(v, digits) {
+const n = finiteOrNull(v);
+if (n == null) return '—';
+const d = typeof digits === 'number' && isFinite(digits) ? Math.max(0, Math.min(6, Math.floor(digits))) : 2;
+return (n > 0 ? '+' : '') + n.toFixed(d);
+}
+function windowNote(win, alg, dates) {
+if (win.disabled) return String(win.reason || '');
+const list = Array.isArray(dates) ? dates : [];
+const parts = [];
+if (win.startedLate) parts.push('起点晚于年初，自首个有效日 ' + (list[win.baseIndex] || '') + ' 起算');
+else parts.push('基准日 ' + (list[win.baseIndex] || ''));
+if (alg && alg.commonBaseIndex > win.baseIndex) parts.push('多序列自 ' + (list[alg.commonBaseIndex] || '') + ' 对齐');
+return parts.join(' · ');
+}
+function pickDefaultRange(wins, ranges, wanted, dates) {
+if (wanted && wins[wanted] && !wins[wanted].disabled) return wanted;
+if (spanDays(dates) > 365) {
+for (const k of ranges) if (k === 'ALL' && wins.ALL && !wins.ALL.disabled) return 'ALL';
+}
+for (const k of ranges) if (wins[k] && !wins[k].disabled) return k;
+return ranges[0];
+}
+function drawdownPct(rebased) {
+const list = Array.isArray(rebased) ? rebased : [];
+const out = []; let peak = null;
+for (const v of list) {
+const n = finiteOrNull(v);
+if (n == null) { out.push(null); continue; }
+if (peak == null || n > peak) peak = n;
+out.push(peak > 0 ? Math.round((n / peak - 1) * 1e8) / 1e6 : 0);
+}
+return out;
+}
+function buildBacktestOption(displayDates, navList, navNames, benchPos, ddList, ddNames, scale, mode, narrow) {
+const dateCount = Array.isArray(displayDates) ? displayDates.length : 0;
+const navType = scale === 'log' ? 'log' : 'value';
+const option = {
+animation: false, color: PALETTE,
+axisPointer: {link: [{xAxisIndex: 'all'}]},
+tooltip: {trigger: 'axis'},
+legend: navNames.length > 1 ? {left: 'left', top: 0, textStyle: {fontSize: narrow ? 10 : 12}} : {show: false},
+grid: [
+{left: 6, right: 12, top: narrow ? 34 : 44, height: '50%', containLabel: true},
+{left: 6, right: 12, top: '74%', bottom: 4, containLabel: true}
+],
+xAxis: [
+{type: 'category', data: displayDates, axisLabel: narrow ? {rotate: 45, fontSize: 10} : {fontSize: 11}},
+{type: 'category', gridIndex: 1, data: displayDates, axisLabel: {show: false}, axisTick: {show: false}}
+],
+yAxis: [
+{type: navType, scale: true, name: mode === 'return' ? '累计收益%' : '净值',
+axisLabel: {fontSize: axisFont({narrow: narrow})}, splitLine: {lineStyle: {color: '#EEE9DF'}}},
+{type: 'value', gridIndex: 1, max: 0, name: '回撤%',
+axisLabel: {fontSize: axisFont({narrow: narrow}), formatter: '{value}%'}, splitLine: {show: false}}
+],
+series: []
+};
+navList.forEach((arr, i) => {
+option.series.push({name: navNames[i], type: 'line',
+data: mode === 'return' ? arr.map(v => v == null ? null : (v - 1) * 100) : arr,
+smooth: false, symbol: 'none', xAxisIndex: 0, yAxisIndex: 0,
+lineStyle: {type: i === benchPos ? 'dashed' : 'solid', width: i === benchPos ? 1 : 2}});
+});
+ddList.forEach((arr, i) => {
+option.series.push({name: ddNames[i], type: 'line', data: arr, smooth: false, symbol: 'none',
+xAxisIndex: 1, yAxisIndex: 1, lineStyle: {width: 1}, areaStyle: {opacity: 0.15}});
+});
+return option;
+}
+/* 共享时序工具条：窗口档位 + 线性/对数（BacktestChart 与 QuantChart controls 复用） */
+function buildWindowToolbar(dates, ranges, handlers) {
+const list = Array.isArray(dates) ? dates : [];
+const wrap = h('div', {class: 'qbh-bt-controls', 'data-qb-bt-controls': ''});
+const rangeGroup = h('div', {class: 'qbh-bt-group', 'data-qb-bt-ranges': '',
+role: 'group', 'aria-label': '时间窗口'});
+const wins = {};
+const btns = {};
+for (const key of ranges) {
+const win = sliceWindow(list, key);
+wins[key] = win;
+const btn = h('button', {type: 'button', class: 'qbh-bt-btn', 'data-qb-bt-range': key,
+text: win.label, title: win.disabled ? win.reason : null});
+if (win.disabled) btn.setAttribute('disabled', '');
+else if (typeof btn.addEventListener === 'function') {
+btn.addEventListener('click', () => handlers.onRange(key));
+}
+btns[key] = btn;
+rangeGroup.appendChild(btn);
+}
+const scaleGroup = h('div', {class: 'qbh-bt-group', 'data-qb-bt-scales': '',
+role: 'group', 'aria-label': '坐标轴'});
+const scaleBtns = {};
+for (const sc of ['linear', 'log']) {
+const btn = h('button', {type: 'button', class: 'qbh-bt-btn qbh-bt-scale-btn',
+'data-qb-bt-scale': sc, text: sc === 'linear' ? '线性' : '对数'});
+if (typeof btn.addEventListener === 'function') {
+btn.addEventListener('click', () => handlers.onScale(sc));
+}
+scaleBtns[sc] = btn;
+scaleGroup.appendChild(btn);
+}
+wrap.appendChild(rangeGroup);
+wrap.appendChild(scaleGroup);
+const refresh = state => {
+for (const key of Object.keys(btns)) {
+btns[key].setAttribute('class', 'qbh-bt-btn' + (key === state.rangeKey ? ' qbh-bt-btn-active' : ''));
+}
+const logOff = state.logDisabled === true;
+scaleBtns.log.setAttribute('class', 'qbh-bt-btn qbh-bt-scale-btn'
++ (logOff ? ' qbh-bt-btn-off' : (state.scale === 'log' ? ' qbh-bt-btn-active' : '')));
+scaleBtns.log.setAttribute('title', logOff ? (state.logTitle || '对数轴仅适用于净值') : '切换为对数坐标');
+scaleBtns.linear.setAttribute('class', 'qbh-bt-btn qbh-bt-scale-btn'
++ (logOff || state.scale !== 'log' ? ' qbh-bt-btn-active' : ''));
+};
+return {el: wrap, wins: wins, refresh: refresh};
+}
+function redrawChart(container) {
+const host = getHost();
+if (!host || !host.QBCharts || typeof host.QBCharts.render !== 'function') return;
+try {
+const maybe = host.QBCharts.render(container, container.__qbChartConfig);
+if (maybe && typeof maybe.catch === 'function') maybe.catch(() => {});
+} catch (e) {  }
+}
 function buildChartOption(preset, encode, opts) {
 const narrow = !!(opts && opts.narrow);
 const {x, series} = normalizeEncode(encode);
@@ -366,15 +631,306 @@ const v = d && typeof d === 'object' ? d.value : d;
 return (v == null || (typeof v === 'number' && !Number.isFinite(v))) ? '—' : String(v);
 })))};
 }
+const BT_RANGES_ALL = ['YTD', '3Y', '5Y', 'ALL'];
+const BT_RANGES_VALID = ['YTD', '1Y', '3Y', '5Y', 'ALL'];
+const BT_METRIC_LABELS = {ret: '区间收益', annRet: '年化收益', maxDD: '最大回撤',
+excess: '相对基准超额', sharpe: '夏普比率'};
+const normRanges = cfg => {
+const raw = cfg && Array.isArray(cfg.ranges) && cfg.ranges.length
+? cfg.ranges.map(String) : BT_RANGES_ALL;
+const out = [];
+for (const k of raw) if (BT_RANGES_VALID.indexOf(k) >= 0 && out.indexOf(k) < 0) out.push(k);
+return out.length ? out : BT_RANGES_ALL;
+};
+const pickDatesAndArrays = enc => ({
+dates: enc.x,
+arrays: enc.series.map(s => s.data),
+names: enc.series.map(s => s.name)
+});
+const roundNav = v => v == null ? '—' : Math.round(v * 1e4) / 1e4;
+/* QuantChart 时序 controls：与 BacktestChart 共享窗口/坐标轴工具条（不破坏无 controls 夹具） */
+function quantChartWithControls(el, p, ctx, container, encRaw) {
+const enc = normalizeEncode(encRaw);
+const ds = pickDatesAndArrays(enc);
+const dates = ds.dates;
+if (!dates.length || !ds.arrays.length) return false;
+const controlsCfg = p.controls && typeof p.controls === 'object' ? p.controls : {};
+const ranges = normRanges(controlsCfg);
+const wins = {};
+for (const key of ranges) wins[key] = sliceWindow(dates, key);
+const state = {
+rangeKey: pickDefaultRange(wins, ranges, String(controlsCfg.defaultRange || ''), dates),
+scale: String(controlsCfg.defaultScale) === 'log' ? 'log' : 'linear', logDisabled: false, logTitle: ''
+};
+const toolbar = buildWindowToolbar(dates, ranges, {
+onRange: key => {
+if (!wins[key] || wins[key].disabled) return;
+state.rangeKey = key;
+applyWin();
+},
+onScale: sc => {
+if (sc === 'log' && state.logDisabled) return;
+state.scale = sc === 'log' ? 'log' : 'linear';
+applyWin();
+}
+});
+function applyWin() {
+const win = wins[state.rangeKey];
+if (!win || win.disabled) return;
+const alg = alignSeries(ds.arrays, win);
+if (!alg.aligned.length) return;
+const displayDates = dates.slice(alg.commonBaseIndex, win.endIndex + 1);
+const y = {};
+let hasBad = false;
+for (let i = 0; i < alg.aligned.length; i++) {
+y[ds.names[alg.order[i]]] = alg.aligned[i];
+if (!hasBad && hasNonPositive(alg.aligned[i])) hasBad = true;
+}
+const option = buildChartOption(p.preset, {x: displayDates, y: y}, {narrow: ctx && ctx.narrow});
+if (hasBad || !hasFiniteValues(alg.aligned)) { state.logDisabled = true; state.logTitle = '切片净值含非正值，已停用对数轴'; state.scale = 'linear'; }
+else state.logDisabled = false;
+if (state.scale === 'log' && option.yAxis && Array.isArray(option.yAxis) && option.yAxis[0]) {
+option.yAxis[0].type = 'log';
+}
+const table = {columns: ['日期'].concat(ds.names),
+rows: displayDates.map((d, i) => [d].concat(alg.aligned.map(a => roundNav(a[i]))))};
+container.__qbChartConfig = {title: String(p.title || '图表'), type: String(p.preset || 'line_multi'),
+option: option, table: table};
+toolbar.refresh(state);
+redrawChart(container);
+}
+function hasFiniteValues(list) {
+for (const arr of list) for (const v of arr) if (finiteOrNull(v) != null) return true;
+return false;
+}
+applyWin();
+appendChildren(el, [p.readHint ? h('p', {class: 'qbh-read-hint', text: String(p.readHint)}) : null,
+toolbar.el, container]);
+return true;
+}
 COMPONENTS.QuantChart = function (el, p, ctx, node, spec, info) {
 const container = h('div', {class: 'qbh-chart', 'data-qb-chart': ''});
-const opt = buildChartOption(p.preset, deref(p.encode || {}, info ? info.data : null),
-{narrow: ctx && ctx.narrow});
+const encRaw = deref(p.encode || {}, info ? info.data : null);
+if (p.controls && typeof p.controls === 'object' && encRaw && Array.isArray(encRaw.x)
+&& encRaw.x.length && encRaw.x.every(d => isValidDate(d))
+&& quantChartWithControls(el, p, ctx, container, encRaw)) return;
+const opt = buildChartOption(p.preset, encRaw, {narrow: ctx && ctx.narrow});
 const tbl = chartTableFromOption(opt);
 container.__qbChartConfig = Object.assign({title: String(p.title || '图表'), type: String(p.preset || 'line_multi'), option: opt}, tbl ? {table: tbl} : {});
 appendChildren(el, [
 p.readHint ? h('p', {class: 'qbh-read-hint', text: String(p.readHint)}) : null,
 container]);
+};
+/* ── R6-A C1：BacktestChart 回测曲线工作台（窗口/坐标轴工具条 + 同窗动态绩效条 + 净值/回撤双图） ── */
+COMPONENTS.BacktestChart = function (el, p, ctx, node, spec, info) {
+const data = info ? info.data : null;
+const enc = normalizeEncode(deref(p.encode || {}, data));
+const ds = pickDatesAndArrays(enc);
+const dates = ds.dates;
+const arrays = ds.arrays;
+const names = ds.names;
+const readHintEl = p.readHint ? h('p', {class: 'qbh-read-hint', text: String(p.readHint)}) : null;
+if (!dates.length || !arrays.length) {
+appendChildren(el, [readHintEl,
+h('p', {class: 'qbh-bt-note', text: '缺少可用的日期或净值序列，无法渲染回测图。'})]);
+return;
+}
+const controlsCfg = p.controls && typeof p.controls === 'object' ? p.controls : {};
+const ranges = normRanges(controlsCfg);
+const metricKeys = (Array.isArray(p.metrics) && p.metrics.length ? p.metrics.map(String) : ['ret', 'annRet', 'maxDD', 'excess'])
+.filter(k => BT_METRIC_LABELS[k] != null);
+const rf = Number(p.rf);
+const mode = p.mode === 'return' ? 'return' : 'nav';
+const benchIdx = names.indexOf(String(p.benchmark || ''));
+let stratIdx = -1;
+for (let i = 0; i < names.length; i++) if (i !== benchIdx) { stratIdx = i; break; }
+if (stratIdx < 0) stratIdx = benchIdx >= 0 ? benchIdx : 0;
+const wins = {};
+for (const key of ranges) wins[key] = sliceWindow(dates, key);
+const state = {
+rangeKey: pickDefaultRange(wins, ranges, String(controlsCfg.defaultRange || ''), dates),
+scale: String(controlsCfg.defaultScale) === 'log' ? 'log' : 'linear',
+logDisabled: false, logTitle: '', note: ''
+};
+const container = h('div', {class: 'qbh-chart', 'data-qb-chart': ''});
+const metricEls = {};
+const metricsRow = h('div', {class: 'qbh-bt-metrics', 'data-qb-bt-metrics': ''});
+for (const mk of metricKeys) {
+const cell = h('div', {class: 'qbh-bt-metric', 'data-qb-bt-metric': mk}, [
+h('span', {class: 'qbh-bt-metric-label', text: BT_METRIC_LABELS[mk]}),
+h('span', {class: 'qbh-bt-metric-value', text: '—'})]);
+metricEls[mk] = cell.childNodes[1];
+metricsRow.appendChild(cell);
+}
+const noteEl = h('p', {class: 'qbh-bt-note', 'data-qb-bt-note': '', text: ''});
+const toolbar = buildWindowToolbar(dates, ranges, {
+onRange: key => {
+if (!wins[key] || wins[key].disabled) return;
+state.rangeKey = key;
+applyWindow();
+},
+onScale: sc => {
+if (sc === 'log' && state.logDisabled) return;
+state.scale = sc === 'log' ? 'log' : 'linear';
+toolbar.refresh(state);
+rebuildChart();
+}
+});
+function applyWindow() {
+const win = wins[state.rangeKey];
+if (!win || win.disabled) return;
+const alg = alignSeries(arrays, win);
+if (!alg.aligned.length) return;
+const alignedOf = idx => {
+const pos = alg.order.indexOf(idx);
+return pos >= 0 ? alg.aligned[pos] : null;
+};
+const rebasedStrat = alignedOf(stratIdx) || [];
+const rebasedBench = benchIdx >= 0 ? alignedOf(benchIdx) : null;
+const mStrat = computeWindowMetrics(rebasedStrat, rf);
+const mBench = rebasedBench ? computeWindowMetrics(rebasedBench, rf) : null;
+const values = {
+ret: mStrat.ret, annRet: mStrat.annRet, maxDD: mStrat.maxDD,
+excess: mStrat.ret != null && mBench && mBench.ret != null ? mStrat.ret - mBench.ret : null,
+sharpe: mStrat.sharpe
+};
+for (const mk of metricKeys) {
+const v = values[mk];
+const elV = metricEls[mk];
+elV.textContent = mk === 'sharpe' ? fmtRatio(v, 2) : fmtPct(v, 2);
+elV.setAttribute('class', 'qbh-bt-metric-value'
++ (v == null ? '' : v > 0 ? ' qbh-up' : v < 0 ? ' qbh-down' : ' qbh-flat'));
+}
+state.note = windowNote(win, alg, dates);
+noteEl.textContent = state.note;
+let logOff = mode === 'return';
+if (!logOff) for (const arr of alg.aligned) if (hasNonPositive(arr)) { logOff = true; break; }
+state.logDisabled = logOff;
+state.logTitle = mode === 'return' ? '对数轴仅适用于净值' : '切片净值含非正值，已停用对数轴';
+if (logOff) state.scale = 'linear';
+state.display = {dates: dates.slice(alg.commonBaseIndex, win.endIndex + 1), alg: alg, win: win};
+toolbar.refresh(state);
+rebuildChart();
+}
+function rebuildChart() {
+const display = state.display;
+if (!display || !display.dates.length) return;
+const navList = []; const navNames = [];
+const ddList = []; const ddNames = [];
+const aligned = display.alg.aligned;
+const order = display.alg.order;
+const benchPos = benchIdx >= 0 ? order.indexOf(benchIdx) : -1;
+for (let i = 0; i < aligned.length; i++) {
+navList.push(aligned[i]);
+navNames.push(names[order[i]]);
+if (order[i] !== benchIdx) { ddList.push(drawdownPct(aligned[i])); ddNames.push(names[order[i]] + '回撤'); }
+}
+if (!ddList.length && navList.length) { ddList.push(drawdownPct(navList[0])); ddNames.push(navNames[0] + '回撤'); }
+const option = buildBacktestOption(display.dates, navList, navNames, benchPos, ddList, ddNames,
+state.scale, mode, ctx && ctx.narrow);
+const table = {columns: ['日期'].concat(navNames),
+rows: display.dates.map((d, i) => [d].concat(navList.map(a => roundNav(a[i]))))};
+container.__qbChartConfig = {title: String(p.title || '回测净值'), type: 'backtest_nav_dd',
+option: option, table: table};
+redrawChart(container);
+}
+applyWindow();
+appendChildren(el, [readHintEl, toolbar.el, metricsRow, noteEl, container]);
+};
+/* ── R6-A C2：HeatmapChart 月度收益日历 / 通用矩阵热力图（语义表格，SSR 同构） ── */
+function heatCellText(v, digits) {
+const n = v == null || v === '' ? null : finiteOrNull(v);
+if (n == null) return '—';
+const d = typeof digits === 'number' && isFinite(digits) ? Math.max(0, Math.min(6, Math.floor(digits))) : 2;
+const s = n.toFixed(d);
+return n > 0 ? '+' + s : s;
+}
+function heatLevel(ratio) {
+return ratio > 0.75 ? 4 : ratio > 0.5 ? 3 : ratio > 0.25 ? 2 : 1;
+}
+function buildHeatTable(p) {
+const mode = p.mode === 'matrix' ? 'matrix' : 'monthly_return';
+const digits = typeof p.digits === 'number' && isFinite(p.digits) ? p.digits : 2;
+const unit = p.unit == null ? '%' : String(p.unit);
+const numOrNull = v => v == null || v === '' ? null : finiteOrNull(v);
+let xLabels; let values; let extraCol = [];
+if (mode === 'matrix') {
+xLabels = (Array.isArray(p.xLabels) ? p.xLabels : []).map(String);
+values = (Array.isArray(p.values) ? p.values : []).map(row => Array.isArray(row) ? row : [row]);
+} else {
+const months = [];
+for (let i = 1; i <= 12; i++) months.push(i + '月');
+xLabels = months;
+values = (Array.isArray(p.values) ? p.values : []).map(row => Array.isArray(row) ? row.slice(0, 12) : []);
+const yearReturns = Array.isArray(p.yearReturns) ? p.yearReturns : [];
+for (let r = 0; r < values.length; r++) {
+const provided = numOrNull(yearReturns[r]);
+if (provided != null) { extraCol.push(provided); continue; }
+const row = values[r].map(v => numOrNull(v));
+let acc = 1; let ok = row.length === 12;
+for (const v of row) if (v == null) { ok = false; break; } else acc *= 1 + v / 100;
+extraCol.push(ok ? (acc - 1) * 100 : null);
+}
+}
+const yLabels = (Array.isArray(p.yLabels) ? p.yLabels : []).map(String);
+const dataCols = mode === 'monthly_return' ? 12 : xLabels.length;
+const flat = [];
+for (const row of values) for (const v of row) { const n = numOrNull(v); if (n != null) flat.push(n); }
+if (mode === 'monthly_return') for (const v of extraCol) { const n = finiteOrNull(v); if (n != null) flat.push(n); }
+let maxAbs = 0; let vmin = null; let vmax = null;
+for (const n of flat) {
+const a = Math.abs(n);
+if (a > maxAbs) maxAbs = a;
+if (vmin == null || n < vmin) vmin = n;
+if (vmax == null || n > vmax) vmax = n;
+}
+const colorScale = mode === 'matrix' && p.colorScale === 'sequential' ? 'sequential' : 'diverging';
+const cellClass = (n, rowIdx, colIdx) => {
+if (n == null) return 'qbh-heat-miss';
+if (colorScale === 'sequential') {
+const span = vmax != null && vmin != null && vmax > vmin ? (n - vmin) / (vmax - vmin) : 0.5;
+return 'qbh-heat-seq-' + heatLevel(span);
+}
+if (n === 0 || maxAbs === 0) return 'qbh-heat-zero';
+const level = heatLevel(Math.abs(n) / maxAbs);
+return (n > 0 ? 'qbh-heat-pos-' : 'qbh-heat-neg-') + level;
+};
+const table = h('table', {class: 'qbh-table qbh-heat-table', 'data-qb-heat-table': '',
+'data-qb-heat-mode': mode});
+const hr = appendTag(appendTag(table, 'thead'), 'tr');
+hr.appendChild(h('th', {class: 'qbh-heat-rowlabel', text: mode === 'matrix' ? '' : '年份'}));
+for (const xl of xLabels) hr.appendChild(h('th', {class: 'qbh-heat-col', text: xl}));
+if (mode === 'monthly_return') hr.appendChild(h('th', {class: 'qbh-heat-col qbh-heat-yearcol', text: '全年'}));
+const tbody = appendTag(table, 'tbody');
+for (let r = 0; r < values.length; r++) {
+const tr = appendTag(tbody, 'tr');
+tr.appendChild(h('th', {class: 'qbh-heat-rowlabel', text: yLabels[r] || String(r + 1)}));
+for (let c = 0; c < dataCols; c++) {
+const raw = numOrNull(values[r][c]);
+tr.appendChild(h('td', {class: 'qbh-heat-cell ' + cellClass(raw),
+text: heatCellText(raw, digits)}));
+}
+if (mode === 'monthly_return') {
+const n = numOrNull(extraCol[r]);
+tr.appendChild(h('td', {class: 'qbh-heat-cell qbh-heat-year ' + cellClass(n),
+text: heatCellText(n, digits)}));
+}
+}
+const noteParts = [];
+if (colorScale === 'sequential') {
+noteParts.push('色越深数值越大' + (vmin != null ? '（' + heatCellText(vmin, digits) + ' ~ ' + heatCellText(vmax, digits) + '）' : ''));
+} else {
+noteParts.push('红=正 绿=负');
+}
+noteParts.push('单位：' + unit);
+if (mode === 'monthly_return') noteParts.push('全年列未提供时按月度复利自动计算');
+const wrap = h('div', {class: 'qbh-heat-wrap'});
+wrap.appendChild(tableScroll(table));
+wrap.appendChild(h('p', {class: 'qbh-heat-note', 'data-qb-heat-note': '', text: noteParts.join(' · ')}));
+return wrap;
+}
+COMPONENTS.HeatmapChart = function (el, p) {
+el.appendChild(buildHeatTable(p || {}));
 };
 COMPONENTS.AccordionDetail = function (el, p) {
 const details = h('details', {class: 'qbh-accordion'});
@@ -557,7 +1113,10 @@ function mergeLive(out, snap) {
 const base = snap && typeof snap === 'object' ? Object.assign({}, snap) : {};
 if (!out || typeof out !== 'object') return base;
 if (Array.isArray(out.rows)) base.rows = out.rows;
-if (out.series && typeof out.series === 'object') base.series = out.series;
+/* R6-A P1 修复：series 改为浅合并——LIVE 只返回部分 series 键时不得整块擦掉快照其余曲线 */
+if (out.series && typeof out.series === 'object') {
+base.series = Object.assign({}, base.series && typeof base.series === 'object' ? base.series : {}, out.series);
+}
 if (out.metrics && typeof out.metrics === 'object') base.metrics = Object.assign({}, base.metrics, out.metrics);
 const nested = out.results || (Object.keys(out).length === 1 && out[Object.keys(out)[0]] && out[Object.keys(out)[0]].results);
 if (nested && typeof nested === 'object' && Array.isArray(base.rows)) {
@@ -697,7 +1256,10 @@ rootEl.__qbHydration.catch(() => {});
 } catch (e) {  }
 return rootEl;
 }
-const QBHybrid = {version: 1, mount, hydrate, renderElement, resolvePath, buildChartOption};
+const QBHybrid = {version: 1, mount, hydrate, renderElement, resolvePath, buildChartOption,
+sliceWindow: sliceWindow, rebaseSeries: alignSeries, alignSeries: alignSeries,
+computeWindowMetrics: computeWindowMetrics, formatYtdLabel: formatYtdLabel,
+buildBacktestOption: buildBacktestOption, mergeLive: mergeLive, parseSegments: parseSegments};
 if (typeof window !== 'undefined') window.QBHybrid = QBHybrid;
 if (typeof module !== 'undefined' && module.exports) module.exports = QBHybrid;
 })();

@@ -11,8 +11,11 @@ compile_hybrid_spec(spec, out_file=...)：
    signature 之前由既有 _credentials_bootstrap_object 保证）。
 
 SSR 与水合的一致性：mount() 检测到 SSR 已产出 [data-qb-block] 时跳过重渲染，
-只对 QuantChart 区块用 QBHybrid.renderElement 原位替换（补 __qbChartConfig），
-随后 initCharts / hydrate 全部复用运行时既有链路——绝不修改 hybrid-runtime.js。
+只对 QuantChart / BacktestChart 区块用 QBHybrid.renderElement 原位替换（补
+__qbChartConfig 与交互绑定），随后 initCharts / hydrate 全部复用运行时既有链路。
+R6-A 起允许修改 assets/hybrid-runtime.js（BacktestChart/HeatmapChart 等）：
+修改运行时须同步维护本编译器 SSR 一致性与 tests/ 下的回归测试
+（JS 运行时与 scripts/hybrid_backtest_math.py 参考实现 <1e-9 精度对照）。
 """
 
 import json
@@ -25,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import compile_bespoke_page as CCP
+import hybrid_backtest_math as IBM
 import hybrid_spec_validator as HSV
 import page_blocks as PB
 import page_style as PS
@@ -318,6 +322,258 @@ def _ssr_quant_chart(props):
     return "".join(parts)
 
 
+# ── R6-A：BacktestChart / HeatmapChart SSR（DOM 结构与 runtime 组件一一对应） ──
+_BT_RANGES_ALL = ["YTD", "3Y", "5Y", "ALL"]
+_BT_RANGES_VALID = ("YTD", "1Y", "3Y", "5Y", "ALL")
+_BT_METRIC_LABELS = {"ret": "区间收益", "annRet": "年化收益", "maxDD": "最大回撤",
+                     "excess": "相对基准超额", "sharpe": "夏普比率"}
+
+
+def _fmt_pct_js(value, digits=2):
+    """与 runtime fmtPct 同口径：None→'—'，正数带 +，百分比 2 位。"""
+    number = _finite(value)
+    if number is None:
+        return "—"
+    scaled = number * 100.0
+    sign = "+" if scaled > 0 else ""
+    return f"{sign}{scaled:.{int(digits)}f}%"
+
+
+def _fmt_ratio_js(value, digits=2):
+    number = _finite(value)
+    if number is None:
+        return "—"
+    sign = "+" if number > 0 else ""
+    return f"{sign}{number:.{int(digits)}f}"
+
+
+def _heat_cell_text(value, digits=2):
+    """与 runtime heatCellText 同口径：缺失 '—'，正数带 +。"""
+    number = _finite(value)
+    if number is None:
+        return "—"
+    text = f"{number:.{int(digits)}f}"
+    return f"+{text}" if number > 0 else text
+
+
+def _heat_level(ratio):
+    return 4 if ratio > 0.75 else 3 if ratio > 0.5 else 2 if ratio > 0.25 else 1
+
+
+def _backtest_state(props):
+    """计算 BacktestChart 默认窗口的完整渲染状态（与 runtime applyWindow 同口径）。"""
+    encode = props.get("encode") if isinstance(props.get("encode"), dict) else {}
+    x_raw = encode.get("x")
+    dates = x_raw if isinstance(x_raw, list) else []
+    y_raw = encode.get("y")
+    names = [str(k) for k in y_raw] if isinstance(y_raw, dict) else []
+    arrays = [y_raw[k] if isinstance(y_raw.get(k), list) else [] for k in names] \
+        if isinstance(y_raw, dict) else []
+    controls = props.get("controls") if isinstance(props.get("controls"), dict) else {}
+    ranges = []
+    for key in (controls.get("ranges") if isinstance(controls.get("ranges"), list)
+                and controls.get("ranges") else _BT_RANGES_ALL):
+        key = str(key)
+        if key in _BT_RANGES_VALID and key not in ranges:
+            ranges.append(key)
+    if not ranges:
+        ranges = list(_BT_RANGES_ALL)
+    metric_keys = [str(m) for m in (props.get("metrics") if isinstance(props.get("metrics"), list)
+                                    and props.get("metrics") else ["ret", "annRet", "maxDD", "excess"])]
+    metric_keys = [m for m in metric_keys if m in _BT_METRIC_LABELS]
+    rf = _finite(props.get("rf")) or 0.0
+    mode = "return" if props.get("mode") == "return" else "nav"
+    bench_idx = names.index(str(props.get("benchmark") or "")) if str(props.get("benchmark") or "") in names else -1
+    strat_idx = -1
+    for i in range(len(names)):
+        if i != bench_idx:
+            strat_idx = i
+            break
+    if strat_idx < 0:
+        strat_idx = bench_idx if bench_idx >= 0 else 0
+    wins = {key: IBM.slice_window(dates, key) for key in ranges}
+    default_key = IBM.pick_default_range(wins, ranges, str(controls.get("defaultRange") or ""), dates)
+    state = {"ok": False, "ranges": ranges, "wins": wins, "defaultKey": default_key,
+             "metricKeys": metric_keys, "mode": mode, "benchIdx": bench_idx,
+             "scale": "log" if str(controls.get("defaultScale") or "") == "log" else "linear",
+             "logDisabled": False, "logTitle": ""}
+    if not dates or not arrays:
+        return state
+    win = wins[default_key]
+    if win.get("disabled"):
+        return state
+    alg = IBM.align_series(arrays, win)
+    if not alg["aligned"]:
+        return state
+    order = alg["order"]
+
+    def aligned_of(index):
+        if index in order:
+            return alg["aligned"][order.index(index)]
+        return None
+
+    rebased_strat = aligned_of(strat_idx) or []
+    rebased_bench = aligned_of(bench_idx) if bench_idx >= 0 else None
+    m_strat = IBM.compute_window_metrics(rebased_strat, rf)
+    m_bench = IBM.compute_window_metrics(rebased_bench, rf) if rebased_bench else None
+    values = {
+        "ret": m_strat["ret"], "annRet": m_strat["ann_ret"], "maxDD": m_strat["max_dd"],
+        "excess": (m_strat["ret"] - m_bench["ret"]) if (m_strat["ret"] is not None and m_bench and m_bench["ret"] is not None) else None,
+        "sharpe": m_strat["sharpe"],
+    }
+    log_disabled = mode == "return" or any(IBM.has_non_positive(chunk) for chunk in alg["aligned"])
+    state.update({
+        "ok": True, "values": values, "note": IBM.window_note(win, alg, dates),
+        "logDisabled": log_disabled,
+        "logTitle": "对数轴仅适用于净值" if mode == "return" else "切片净值含非正值，已停用对数轴",
+        "scale": "linear" if log_disabled else state["scale"],
+        "commonBaseIndex": alg["commonBaseIndex"], "endIndex": win["endIndex"],
+    })
+    return state
+
+
+def _ssr_backtest_chart(props):
+    """BacktestChart SSR：工具条骨架 + 默认窗口绩效条 + 图注 + 图表容器。"""
+    parts = []
+    if props.get("readHint"):
+        parts.append(f'<p class="qbh-read-hint">{_esc(props["readHint"])}</p>')
+    state = _backtest_state(props)
+    if not state["ok"] and not state["ranges"]:
+        parts.append('<p class="qbh-bt-note">缺少可用的日期或净值序列，无法渲染回测图。</p>')
+        return "".join(parts)
+    # 工具条（窗口档位 + 线性/对数），与 runtime buildWindowToolbar+refresh 同构
+    ranges_html = []
+    for key in state["ranges"]:
+        win = state["wins"][key]
+        active = key == state["defaultKey"] and not win.get("disabled")
+        cls = "qbh-bt-btn" + (" qbh-bt-btn-active" if active else "")
+        title = f' title="{_esc_attr(win["reason"])}"' if win.get("disabled") and win.get("reason") else ""
+        disabled = " disabled=\"\"" if win.get("disabled") else ""
+        ranges_html.append(f'<button type="button" class="{cls}" data-qb-bt-range="{key}"{title}{disabled}>{_esc(win["label"])}</button>')
+    scale = state["scale"]
+    log_off = state["logDisabled"]
+    log_cls = "qbh-bt-btn qbh-bt-scale-btn" + (" qbh-bt-btn-off" if log_off else (" qbh-bt-btn-active" if scale == "log" else ""))
+    log_title = state["logTitle"] if log_off else "切换为对数坐标"
+    linear_cls = "qbh-bt-btn qbh-bt-scale-btn" + (" qbh-bt-btn-active" if (log_off or scale != "log") else "")
+    parts.append(
+        '<div class="qbh-bt-controls" data-qb-bt-controls="">'
+        f'<div class="qbh-bt-group" data-qb-bt-ranges="" role="group" aria-label="时间窗口">{"".join(ranges_html)}</div>'
+        '<div class="qbh-bt-group" data-qb-bt-scales="" role="group" aria-label="坐标轴">'
+        f'<button type="button" class="{linear_cls}" data-qb-bt-scale="linear">线性</button>'
+        f'<button type="button" class="{log_cls}" data-qb-bt-scale="log" title="{_esc_attr(log_title)}">对数</button>'
+        "</div></div>")
+    # 默认窗口动态绩效条（数值由 hybrid_backtest_math 参考实现计算）
+    metrics_html = []
+    for mk in state["metricKeys"]:
+        value = (state.get("values") or {}).get(mk)
+        text = _fmt_ratio_js(value, 2) if mk == "sharpe" else _fmt_pct_js(value, 2)
+        tone = "" if value is None else (" qbh-up" if value > 0 else " qbh-down" if value < 0 else " qbh-flat")
+        metrics_html.append(
+            f'<div class="qbh-bt-metric" data-qb-bt-metric="{mk}">'
+            f'<span class="qbh-bt-metric-label">{_esc(_BT_METRIC_LABELS[mk])}</span>'
+            f'<span class="qbh-bt-metric-value{tone}">{_esc(text)}</span></div>')
+    parts.append(f'<div class="qbh-bt-metrics" data-qb-bt-metrics="">{"".join(metrics_html)}</div>')
+    note = state.get("note")
+    if note is None:
+        win = state["wins"].get(state["defaultKey"]) or {}
+        note = str(win.get("reason") or "")
+    parts.append(f'<p class="qbh-bt-note" data-qb-bt-note="">{_esc(note)}</p>')
+    parts.append('<div class="qbh-chart" data-qb-chart=""></div>')
+    return "".join(parts)
+
+
+def _ssr_heat_table(props):
+    """HeatmapChart SSR：月度收益日历 / 通用矩阵语义表格（与 runtime buildHeatTable 同构）。"""
+    mode = "matrix" if props.get("mode") == "matrix" else "monthly_return"
+    digits = props.get("digits") if _finite(props.get("digits")) is not None else 2
+    unit = "%" if props.get("unit") is None else str(props.get("unit"))
+
+    def num_or_none(value):
+        return _finite(value) if value is not None and value != "" else None
+
+    if mode == "matrix":
+        x_labels = [str(v) for v in props.get("xLabels")] if isinstance(props.get("xLabels"), list) else []
+        raw_values = props.get("values") if isinstance(props.get("values"), list) else []
+        values = [row if isinstance(row, list) else [row] for row in raw_values]
+    else:
+        x_labels = [f"{i}月" for i in range(1, 13)]
+        raw_values = props.get("values") if isinstance(props.get("values"), list) else []
+        values = [row[:12] if isinstance(row, list) else [] for row in raw_values]
+        year_returns = props.get("yearReturns") if isinstance(props.get("yearReturns"), list) else []
+        extra_col = []
+        for row in values:
+            provided = num_or_none(year_returns[len(extra_col)] if len(extra_col) < len(year_returns) else None)
+            if provided is not None:
+                extra_col.append(provided)
+                continue
+            cells = [num_or_none(v) for v in row]
+            acc = 1.0
+            ok = len(cells) == 12
+            for cell in cells:
+                if cell is None:
+                    ok = False
+                    break
+                acc *= 1 + cell / 100
+            extra_col.append((acc - 1) * 100 if ok else None)
+        values = [row for row in values]
+    y_labels = [str(v) for v in props.get("yLabels")] if isinstance(props.get("yLabels"), list) else []
+    data_cols = 12 if mode == "monthly_return" else len(x_labels)
+    flat = []
+    for row in values:
+        for v in row:
+            number = num_or_none(v)
+            if number is not None:
+                flat.append(number)
+    if mode == "monthly_return":
+        for v in extra_col:
+            number = num_or_none(v)
+            if number is not None:
+                flat.append(number)
+    max_abs = max((abs(n) for n in flat), default=0.0)
+    vmin = min(flat) if flat else None
+    vmax = max(flat) if flat else None
+    color_scale = "sequential" if mode == "matrix" and props.get("colorScale") == "sequential" else "diverging"
+
+    def cell_class(number):
+        if number is None:
+            return "qbh-heat-miss"
+        if color_scale == "sequential":
+            span = (number - vmin) / (vmax - vmin) if (vmin is not None and vmax is not None and vmax > vmin) else 0.5
+            return f"qbh-heat-seq-{_heat_level(span)}"
+        if number == 0 or max_abs == 0:
+            return "qbh-heat-zero"
+        level = _heat_level(abs(number) / max_abs)
+        return ("qbh-heat-pos-" if number > 0 else "qbh-heat-neg-") + str(level)
+
+    head_cells = ['<th class="qbh-heat-rowlabel">年份</th>' if mode == "monthly_return" else '<th class="qbh-heat-rowlabel"></th>']
+    head_cells += [f'<th class="qbh-heat-col">{_esc(xl)}</th>' for xl in x_labels]
+    if mode == "monthly_return":
+        head_cells.append('<th class="qbh-heat-col qbh-heat-yearcol">全年</th>')
+    body_rows = []
+    for r_index, row in enumerate(values):
+        cells = [f'<th class="qbh-heat-rowlabel">{_esc(y_labels[r_index] if r_index < len(y_labels) else str(r_index + 1))}</th>']
+        for c_index in range(data_cols):
+            raw = num_or_none(row[c_index] if c_index < len(row) else None)
+            cells.append(f'<td class="qbh-heat-cell {cell_class(raw)}">{_esc(_heat_cell_text(raw, digits))}</td>')
+        if mode == "monthly_return":
+            raw = num_or_none(extra_col[r_index] if r_index < len(extra_col) else None)
+            cells.append(f'<td class="qbh-heat-cell qbh-heat-year {cell_class(raw)}">{_esc(_heat_cell_text(raw, digits))}</td>')
+        body_rows.append("<tr>" + "".join(cells) + "</tr>")
+    note_parts = []
+    if color_scale == "sequential":
+        span = f"（{_heat_cell_text(vmin, digits)} ~ {_heat_cell_text(vmax, digits)}）" if vmin is not None else ""
+        note_parts.append(f"色越深数值越大{span}")
+    else:
+        note_parts.append("红=正 绿=负")
+    note_parts.append(f"单位：{unit}")
+    if mode == "monthly_return":
+        note_parts.append("全年列未提供时按月度复利自动计算")
+    table = (f'<table class="qbh-table qbh-heat-table" data-qb-heat-table="" data-qb-heat-mode="{mode}">'
+             f'<thead><tr>{"".join(head_cells)}</tr></thead><tbody>{"".join(body_rows)}</tbody></table>')
+    return ('<div class="qbh-heat-wrap"><div class="qb-table-scroll">' + table + "</div>"
+            f'<p class="qbh-heat-note" data-qb-heat-note="">{_esc(" · ".join(note_parts))}</p></div>')
+
+
 def _ssr_accordion_detail(props):
     open_attr = ' open=""' if props.get("open") is True else ""
     body = []
@@ -356,6 +612,8 @@ _SSR_BY_TYPE = {
     "PivotCompareTable": _ssr_pivot_compare_table,
     "RankedScreenerTable": _ssr_ranked_screener_table,
     "QuantChart": _ssr_quant_chart,
+    "BacktestChart": _ssr_backtest_chart,
+    "HeatmapChart": _ssr_heat_table,
     "AccordionDetail": _ssr_accordion_detail,
     "CustomSlot": _ssr_custom_slot,
 }
@@ -482,7 +740,9 @@ function chartTable(opt) {
   try {
     var series = (opt.series || []).filter(function (s) { return Array.isArray(s.data); });
     if (!series.length) return null;
-    var xData = opt.xAxis && Array.isArray(opt.xAxis.data) ? opt.xAxis.data : null;
+    /* R6-A P1：BacktestChart 双 grid 下 opt.xAxis 是数组，取第一支 x 轴 */
+    var x0 = Array.isArray(opt.xAxis) ? opt.xAxis[0] : opt.xAxis;
+    var xData = x0 && Array.isArray(x0.data) ? x0.data : null;
     var yCats = !xData && opt.yAxis && Array.isArray(opt.yAxis.data) ? opt.yAxis.data : null;
     if (xData && xData.length) {
       var cols = ['类别'].concat(series.map(function (s) { return s.name || '系列'; }));
@@ -527,7 +787,9 @@ function boot() {
     });
     Object.keys(spec.elements || {}).forEach(function (id) {
       var node = spec.elements[id];
-      if (!node || node.type !== 'QuantChart') return;
+      /* QuantChart / BacktestChart 需运行时补 __qbChartConfig 与交互绑定，SSR 版原位换装；
+         HeatmapChart 等语义表格组件 SSR 即最终 DOM，不换装。 */
+      if (!node || (node.type !== 'QuantChart' && node.type !== 'BacktestChart')) return;
       var fresh = window.QBHybrid.renderElement(spec, id);
       var old = blocks[id];
       if (fresh && old && old.parentNode) old.parentNode.replaceChild(fresh, old);

@@ -280,6 +280,91 @@
 }
 .qbh-chart { width: 100%; max-width: 100%; min-height: 230px; min-width: 0; }
 
+/* ---------- R6-A BacktestChart：窗口/坐标轴工具条 + 同窗动态绩效条 + 图注 ---------- */
+.qbh-bt-controls {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin: 0 0 8px; min-width: 0; max-width: 100%;
+}
+.qbh-bt-group { display: inline-flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.qbh-bt-btn {
+  appearance: none; border: 1px solid var(--qbh-border);
+  background: var(--qbh-card); color: var(--qbh-ink-soft);
+  border-radius: 4px; padding: 3px 10px;
+  font-size: 12.5px; line-height: 1.5; cursor: pointer; white-space: nowrap;
+  font-variant-numeric: tabular-nums; min-width: 0; max-width: 100%;
+}
+.qbh-bt-btn:hover { border-color: var(--qbh-navy-soft); color: var(--qbh-navy); }
+.qbh-bt-btn-active {
+  background: var(--qbh-navy); border-color: var(--qbh-navy);
+  color: #FFFFFF; font-weight: 600;
+}
+.qbh-bt-btn-off, .qbh-bt-btn[disabled] { opacity: 0.4; cursor: not-allowed; }
+.qbh-bt-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(136px, 1fr));
+  gap: 8px; margin: 0 0 8px; min-width: 0; max-width: 100%;
+}
+.qbh-bt-metric {
+  background: var(--qbh-card); border: 1px solid var(--qbh-border);
+  border-radius: 6px; padding: 6px 10px;
+  display: flex; flex-direction: column; gap: 1px;
+  min-width: 0; box-sizing: border-box;
+}
+.qbh-bt-metric-label { font-size: 12px; color: var(--qbh-gray); min-width: 0; overflow-wrap: anywhere; }
+.qbh-bt-metric-value {
+  font-size: 19px; line-height: 1.25; font-weight: 700; color: var(--qbh-navy);
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+}
+.qbh-bt-note {
+  margin: 0 0 6px; font-size: 12px; line-height: 1.5; color: var(--qbh-gray);
+  min-width: 0; overflow-wrap: anywhere;
+}
+
+/* ---------- R6-A HeatmapChart：月度收益日历 / 矩阵热力表（红涨绿跌克制色阶） ---------- */
+.qbh-heat-wrap { min-width: 0; max-width: 100%; }
+.qbh-heat-table th.qbh-heat-rowlabel {
+  position: sticky; left: 0; z-index: 1;
+  background: var(--qbh-card); color: var(--qbh-navy); font-weight: 600;
+  white-space: nowrap;
+}
+.qbh-heat-table td.qbh-heat-cell {
+  text-align: right; font-variant-numeric: tabular-nums;
+  font-size: 13px; padding: 6px 8px; white-space: nowrap;
+}
+.qbh-heat-pos-1 { background: #FDF2EE; }
+.qbh-heat-pos-2 { background: #FBE3DC; }
+.qbh-heat-pos-3 { background: #F7CFC4; }
+.qbh-heat-pos-4 { background: #F1B7A8; }
+.qbh-heat-neg-1 { background: #EFF6F1; }
+.qbh-heat-neg-2 { background: #DFF0E4; }
+.qbh-heat-neg-3 { background: #C9E5D0; }
+.qbh-heat-neg-4 { background: #ADD7BA; }
+.qbh-heat-zero { background: var(--qbh-chip); }
+.qbh-heat-miss { color: var(--qbh-gray); }
+.qbh-heat-seq-1 { background: #F5F8FB; }
+.qbh-heat-seq-2 { background: #E0EBF3; }
+.qbh-heat-seq-3 { background: #C8DBEB; }
+.qbh-heat-seq-4 { background: #A9C7E1; }
+.qbh-heat-year { font-weight: 600; }
+.qbh-heat-note {
+  margin: 6px 0 0; font-size: 12px; line-height: 1.5; color: var(--qbh-gray);
+  min-width: 0; overflow-wrap: anywhere;
+}
+/* 金融暗黑终端风格下的热力色阶：低饱和暗底，保持红涨绿跌语义不刺眼 */
+html[data-qb-page-style="financial_terminal"] .qbh-heat-pos-1 { background: #2a1a16; }
+html[data-qb-page-style="financial_terminal"] .qbh-heat-pos-2 { background: #3c231c; }
+html[data-qb-page-style="financial_terminal"] .qbh-heat-pos-3 { background: #522d22; }
+html[data-qb-page-style="financial_terminal"] .qbh-heat-pos-4 { background: #6a382a; }
+html[data-qb-page-style="financial_terminal"] .qbh-heat-neg-1 { background: #16241c; }
+html[data-qb-page-style="financial_terminal"] .qbh-heat-neg-2 { background: #1d3126; }
+html[data-qb-page-style="financial_terminal"] .qbh-heat-neg-3 { background: #264130; }
+html[data-qb-page-style="financial_terminal"] .qbh-heat-neg-4 { background: #30523c; }
+html[data-qb-page-style="financial_terminal"] .qbh-heat-seq-1 { background: #141a21; }
+html[data-qb-page-style="financial_terminal"] .qbh-heat-seq-2 { background: #1c2530; }
+html[data-qb-page-style="financial_terminal"] .qbh-heat-seq-3 { background: #26333f; }
+html[data-qb-page-style="financial_terminal"] .qbh-heat-seq-4 { background: #324755; }
+
 /* ---------- CustomSlot：受控定制块（第 10 原语）安全底座，全变量适配三套主题 ---------- */
 .qbh-custom-slot {
   background: var(--qbh-card); border: 1px solid var(--qbh-border);
@@ -330,6 +415,8 @@ html[data-qb-page-style="financial_terminal"] .qbh-custom-slot td { font-size: m
   .qbh-summary-text { font-size: 14px; }
   .qbh-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .qbh-kpi-value { font-size: 22px; }
+  .qbh-bt-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .qbh-bt-metric-value { font-size: 18px; }
 }
 /* 320px 窄机：徽章允许换行、卡片内边距收紧，保证零横向溢出与首屏紧凑 */
 @media (max-width: 360px) {
@@ -343,6 +430,8 @@ html[data-qb-page-style="financial_terminal"] .qbh-custom-slot td { font-size: m
   .qbh-badge { margin-left: 0; }
   .qbh-table th, .qbh-table td { padding: 6px 7px; font-size: 14px; }
   .qbh-kpi-value { font-size: 22px; }
+  .qbh-bt-btn { padding: 3px 8px; font-size: 12px; }
+  .qbh-heat-table td.qbh-heat-cell { padding: 4px 5px; font-size: 12px; }
 }
 
 /* 短视口首屏证据前置（verify_page 硬合同）：压缩导语与装饰层，把 KPI/主图/主表前移，
