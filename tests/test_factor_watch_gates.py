@@ -1,12 +1,13 @@
-"""因子观察台设计门槛回归测试。
+"""因子观察台设计门槛回归测试（G3 门禁分级双轨制）。
 
-直接在真实浏览器里执行 scripts/dashboard_design_checks.mjs 的 dashboardDesignMetrics，
-对三类夹具断言：
-1. 合规因子页（结论前置 + 因子导航 + 带日期指标 + ≤3 张主宽图）→ 无因子门槛问题；
-2. 退化因子页（通用看板形态：无结论节点、无因子分组、指标缺日期、5 图纵堆）→ 命中门槛；
+直接在真实浏览器里执行 skills/quant-buddy-view/scripts/dashboard_design_checks.mjs
+的 dashboardDesignMetrics，对三类夹具断言：
+1. 合规因子页（结论前置 + 因子导航 + 带日期指标 + ≤3 张主宽图）→ 无因子门槛问题与警告；
+2. 退化因子页（通用看板形态：无结论节点、无因子分组、指标缺日期、5 图纵堆）→
+   非严格模式记为 soft 警告（带 soft_gates 码，不阻断）；STRICT_QUALITY_GATE 严格模式
+   重新按 Hard Fail 拦截（problems）；
 3. 非因子研究页 → 因子门槛不越界（scope guard）。
 """
-import re
 import unittest
 from pathlib import Path
 
@@ -51,9 +52,18 @@ GATE_PREFIXES = (
     "因子卡数量", "实时指标缺少自身数据日期", "缺少数据节奏分层声明", "非折叠 full-width 图表",
 )
 
+GATE_CODES = (
+    "FACTOR_CONCLUSION_MISSING", "FACTOR_CONCLUSION_NOT_FIRST_SCREEN", "FACTOR_CONCLUSION_PLACEHOLDER",
+    "FACTOR_NAV_NOT_FIRST_SCREEN", "METRIC_DATE_MISSING", "FACTOR_CADENCE_MISSING", "FULL_WIDTH_CHART_STACK",
+)
+
 
 def _factor_problems(problems):
     return [p for p in problems if str(p).startswith(GATE_PREFIXES)]
+
+
+def _factor_warnings(warnings):
+    return [w for w in warnings if any(code in str(w) for code in GATE_CODES)]
 
 
 class FactorWatchGateTests(unittest.TestCase):
@@ -61,6 +71,8 @@ class FactorWatchGateTests(unittest.TestCase):
     def setUpClass(cls):
         source = CHECKS.read_text(encoding="utf-8")
         source = source.replace("export function dashboardDesignMetrics", "function dashboardDesignMetrics")
+        # A4: DESIGN_FIX_HINTS 只在 Node 校验器（verify_page.mjs）使用，浏览器夹具里是惰性常量。
+        source = source.replace("export const DESIGN_FIX_HINTS", "const DESIGN_FIX_HINTS")
         if "export " in source:
             raise AssertionError("checks module has unexpected exports")
         cls.harness_js = source + "\nwindow.__ddm = dashboardDesignMetrics;"
@@ -73,12 +85,13 @@ class FactorWatchGateTests(unittest.TestCase):
         cls._browser.close()
         cls._pw.stop()
 
-    def _run(self, html):
+    def _run(self, html, options=False):
+        import json
         page = self._browser.new_page(viewport={"width": 1440, "height": 1000})
         try:
             page.set_content(html)
             page.add_script_tag(content=self.harness_js)
-            return page.evaluate("window.__ddm(false)")
+            return page.evaluate("window.__ddm(" + json.dumps(options) + ")")
         finally:
             page.close()
 
@@ -86,9 +99,23 @@ class FactorWatchGateTests(unittest.TestCase):
         result = self._run(GOOD)
         self.assertEqual(_factor_problems(result["problems"]), [],
                          f"合规因子页不应命中门槛: {result['problems']}")
+        self.assertEqual(_factor_warnings(result.get("warnings") or []), [],
+                         f"合规因子页不应产生因子警告: {result.get('warnings')}")
 
-    def test_degraded_factor_page_hits_gates(self):
+    def test_degraded_factor_page_records_soft_warnings_online(self):
+        """G3: 线上放行——退化因子页记录带码警告，不再阻断验收。"""
         result = self._run(BAD)
+        self.assertEqual(_factor_problems(result["problems"]), [],
+                         f"非严格模式因子门槛不应进入 problems: {result['problems']}")
+        warning_text = " ".join(_factor_warnings(result.get("warnings") or []))
+        self.assertIn("FACTOR_CONCLUSION_MISSING", warning_text)
+        self.assertIn("FACTOR_NAV_NOT_FIRST_SCREEN", warning_text)
+        self.assertIn("FACTOR_CADENCE_MISSING", warning_text)
+        self.assertIn("FULL_WIDTH_CHART_STACK", warning_text)
+
+    def test_degraded_factor_page_still_hard_under_strict_gate(self):
+        """R2: STRICT_QUALITY_GATE=1 离线严格模式仍按 Hard Fail 拦截。"""
+        result = self._run(BAD, {"strictQualityGate": True})
         problems = _factor_problems(result["problems"])
         joined = " ".join(problems)
         self.assertIn("主结论", joined)
@@ -97,9 +124,11 @@ class FactorWatchGateTests(unittest.TestCase):
         self.assertIn("5 张纵向堆叠", joined)
 
     def test_non_factor_page_not_gated(self):
-        result = self._run(SCOPE)
-        self.assertEqual(_factor_problems(result["problems"]), [],
-                         f"非因子页不应触发因子门槛: {result['problems']}")
+        for options in (False, {"strictQualityGate": True}):
+            result = self._run(SCOPE, options)
+            self.assertEqual(_factor_problems(result["problems"]), [],
+                             f"非因子页不应触发因子门槛: {result['problems']}")
+            self.assertEqual(_factor_warnings(result.get("warnings") or []), [])
 
 
 if __name__ == "__main__":
