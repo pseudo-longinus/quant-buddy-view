@@ -10,7 +10,7 @@ JS 端重算并原位覆盖，两端 DOM 结构与数值口径完全一致。
 窗口口径（与 workflows/hybrid-v1-spec.md 的 R6 组件节对齐）：
 - YTD：以上一年最后一个交易日收盘为 1.0 基准；序列当年才开始时以首个
   有效日为基准并标 startedLate（图注显示「起点晚于年初」）；
-- 1Y/3Y/5Y：从最新日期往前推 N 个自然年，以该日或之前最近的交易日为
+- 1Y/3Y/5Y/10Y：从最新日期往前推 N 个自然年，以该日或之前最近的交易日为
   基准；找不到基准日（窗口早于首个有效日）时 disabled（按钮置灰）；
 - ALL：以序列首个有效日为基准。
 
@@ -24,8 +24,17 @@ JS 端重算并原位覆盖，两端 DOM 结构与数值口径完全一致。
 
 import math
 
-WINDOW_KEYS = ("YTD", "1Y", "3Y", "5Y", "ALL")
-WINDOW_LABELS = {"1Y": "近1年", "3Y": "近3年", "5Y": "近5年", "ALL": "全历史"}
+WINDOW_KEYS = ("YTD", "1Y", "3Y", "5Y", "10Y", "ALL")
+WINDOW_LABELS = {"1Y": "近1年", "3Y": "近3年", "5Y": "近5年", "10Y": "近10年", "ALL": "全历史"}
+# R6-B：ValuationGauge 估值水位统计窗口档位
+VALUATION_WINDOWS = ("3Y", "5Y", "10Y", "ALL")
+VALUATION_ZONE_DEFAULTS = (
+    {"max": 20, "label": "低估区间", "tone": "low"},
+    {"max": 40, "label": "偏低区间", "tone": "mid-low"},
+    {"max": 60, "label": "合理中性", "tone": "mid"},
+    {"max": 80, "label": "偏高区间", "tone": "mid-high"},
+    {"max": 100, "label": "高估区间", "tone": "high"},
+)
 SHARPE_DAYS = 252
 MIN_ANNUAL_TRADING_DAYS = 60
 
@@ -112,7 +121,7 @@ def slice_window(dates, key):
         # 序列当年才开始：以首个有效日为基准，图注标「起点晚于年初」。
         base.update(startIndex=0, baseIndex=0, endIndex=n - 1, startedLate=True)
         return base
-    years_n = int(key[:-1]) if len(key) == 2 and key[1:] == "Y" and key[0].isdigit() else None
+    years_n = int(key[:-1]) if key.endswith("Y") and key[:-1].isdigit() and 1 <= int(key[:-1]) <= 99 else None
     if not years_n:
         base.update(disabled=True, reason="未知窗口档位")
         return base
@@ -313,3 +322,121 @@ def fmt_ratio(value, digits=2):
         return "—"
     sign = "+" if number > 0 else ""
     return f"{sign}{number:.{digits}f}"
+
+
+# ── R6-B：估值水位统计（ValuationGauge / JS computeValuationStats 同口径） ──
+def percentile(sorted_values, p):
+    """线性插值分位数：idx = (n - 1) * p / 100。空序列返回 None。"""
+    n = len(sorted_values)
+    if n == 0:
+        return None
+    idx = (n - 1) * float(p) / 100.0
+    lo = int(math.floor(idx))
+    hi = int(math.ceil(idx))
+    if lo == hi:
+        return sorted_values[lo]
+    return sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * (idx - lo)
+
+
+def rank_percentile(sorted_values, current):
+    """当前值历史分位 = (count(<cur) + 0.5*count(==cur)) / n * 100，钳位 [0, 100]。
+
+    sorted_values 须为升序有限数值；current 缺失/非有限或 n==0 时返回 None。
+    """
+    n = len(sorted_values)
+    cur = _finite(current)
+    if n == 0 or cur is None:
+        return None
+    less = 0
+    equal = 0
+    for v in sorted_values:
+        if v < cur:
+            less += 1
+        elif v == cur:
+            equal += 1
+    return min(100.0, max(0.0, (less + 0.5 * equal) / n * 100.0))
+
+
+def pick_zone(zones, rank_pct):
+    """按分位点选区段（第一个 rank_pct <= max 的区段；越界落最后一段）。"""
+    if rank_pct is None or not isinstance(zones, list) or not zones:
+        return None
+    chosen = None
+    for zone in zones:
+        if not isinstance(zone, dict):
+            continue
+        chosen = zone
+        try:
+            ceiling = float(zone.get("max"))
+        except (TypeError, ValueError):
+            ceiling = 100.0
+        if rank_pct <= ceiling:
+            break
+    if chosen is None:
+        return None
+    return {"max": chosen.get("max"), "label": str(chosen.get("label") or ""),
+            "tone": str(chosen.get("tone") or "mid")}
+
+
+# R6-B：current「未提供」与「显式提供但非有限」的区分哨兵（与 JS undefined/null 同口径）
+_CURRENT_UNSET = object()
+
+
+def compute_valuation_stats(dates, values, window_key="ALL", current=_CURRENT_UNSET, zones=None):
+    """估值水位窗口统计（JS computeValuationStats 同口径，<1e-9 精度对照）。
+
+    dates 为升序合法 YYYY-MM-DD；values 允许 null/非有限值（跳过，允许负值如 ERP）。
+    current：省略（_CURRENT_UNSET）→ 回退窗口内最后一个有效值（currentSource="last"）；
+    显式提供且有限（含 $ref 解析值）→ 用它算历史分位；显式提供但非有限 → current=None
+    （渲染 —，绝不回退也绝不填 0）。
+    返回 dict 含 label/disabled/reason/endIndex/asOf/sampleCount/min/max/mean/
+    p10..p90/current/currentSource/rankPct/zone。
+    """
+    date_list = [str(d) for d in (dates or [])]
+    zone_list = list(zones) if isinstance(zones, list) and zones else list(VALUATION_ZONE_DEFAULTS)
+    win = slice_window(date_list, str(window_key or "ALL"))
+    values = values if isinstance(values, list) else []
+    out = {"key": win["key"], "label": win["label"], "disabled": bool(win["disabled"]),
+           "reason": win.get("reason"), "startIndex": win["startIndex"],
+           "endIndex": win["endIndex"], "asOf": "", "sampleCount": 0,
+           "min": None, "max": None, "mean": None,
+           "p10": None, "p25": None, "p50": None, "p75": None, "p90": None,
+           "current": None, "currentSource": None, "rankPct": None, "zone": None}
+    if win["disabled"]:
+        return out
+    start = max(0, int(win["startIndex"]))
+    end = int(win["endIndex"])
+    pairs = []
+    for i in range(start, end + 1):
+        number = _finite(values[i] if i < len(values) else None)
+        if number is not None:
+            pairs.append(number)
+    if 0 <= end < len(date_list):
+        out["asOf"] = date_list[end]
+    out["sampleCount"] = len(pairs)
+    if not pairs:
+        return out
+    srt = sorted(pairs)
+    out.update({"min": srt[0], "max": srt[-1], "mean": sum(pairs) / len(pairs),
+                "p10": percentile(srt, 10), "p25": percentile(srt, 25),
+                "p50": percentile(srt, 50), "p75": percentile(srt, 75),
+                "p90": percentile(srt, 90)})
+    if current is _CURRENT_UNSET:
+        cur = None
+        source = "last"
+        for i in range(end, start - 1, -1):
+            number = _finite(values[i] if i < len(values) else None)
+            if number is not None:
+                cur = number
+                break
+    else:
+        cur = _finite(current)
+        source = "explicit"
+        if cur is None:
+            # 显式提供了 current 但解析为非有限值：一律按缺失渲染 —，绝不回退
+            return out
+    out["current"] = cur
+    out["currentSource"] = source
+    out["rankPct"] = rank_percentile(srt, cur)
+    out["zone"] = pick_zone(zone_list, out["rankPct"])
+    return out
